@@ -218,7 +218,7 @@
             }
           }
         ],
-        "title": "Fraud Count per 5 minute",
+        "title": "Fraud Count per 1 minute",
         "type": "timeseries"
       },
       {
@@ -552,7 +552,7 @@
             }
           }
         ],
-        "title": "Panel Title",
+        "title": "Fraud Hotspots by Country",
         "type": "geomap"
       },
       {
@@ -711,7 +711,7 @@
             "table": "transactions"
           }
         ],
-        "title": "Fraud Transactions Per country",
+        "title": "Fraud Transactions per Country",
         "type": "barchart"
       },
       {
@@ -813,7 +813,7 @@
     },
     "timepicker": {},
     "timezone": "browser",
-    "title": "Fraud Detection Dahboard",
+    "title": "Fraud Detection Dashboard",
     "uid": "bdy3lkh40l8u8b",
     "version": 26,
     "weekStart": ""
