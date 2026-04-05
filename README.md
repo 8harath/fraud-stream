@@ -1,196 +1,283 @@
+# Real-Time Fraud Detection with Spark Structured Streaming
 
-# Real-Time Fraud Detection System
+This repository implements a finance-domain streaming analytics system that detects suspicious banking transactions in real time with Kafka, Apache Spark Structured Streaming, a scikit-learn model, TimescaleDB, and Grafana.
 
-## Overview
+For university submission, use these assignment-oriented documents:
 
-This project implements a real-time fraud detection system using Kafka, Spark Structured Streaming, Machine Learning, TimescaleDB, and Grafana for banking transactions. The system detects fraudulent transactions by processing real-time transaction data from Kafka, applying a machine learning model, and storing the results in TimescaleDB for monitoring through a Grafana dashboard.
+- [ASSIGNMENT_REPORT.md](ASSIGNMENT_REPORT.md)
+- [SCREENSHOT_GUIDE.md](SCREENSHOT_GUIDE.md)
+- [RUN_AND_SUBMIT_GUIDE.md](RUN_AND_SUBMIT_GUIDE.md)
 
----
+## Project Summary
 
-## Components
+The selected Big Data tool in this repository is **Apache Spark Structured Streaming**. Kafka is used for ingestion, TimescaleDB stores processed events, and Grafana visualizes the results. The project simulates both normal and suspicious transactions, classifies them in a streaming pipeline, and exposes fraud metrics through a dashboard.
 
-The system consists of the following components:
+## Why This Qualifies as a Big Data Project
 
-1. **Kafka Broker**: Ingests real-time banking transactions and distributes them to consumers.
-2. **Zookeeper**: Manages the Kafka broker.
-3. **Producer**: 
-   - **Normal Producer**: Generates legitimate transaction data and sends it to the Kafka topic `raw_transactions`.
-   - **Hacker Producer**: Simulates fraudulent transactions that will be flagged by the machine learning model.
-4. **Spark Cluster**: 
-   - **Spark Master** and **Spark Workers**: Run a Spark Structured Streaming job that reads transaction data from Kafka, applies feature extraction, and infers fraud probability using a pre-trained machine learning model.
-5. **TimescaleDB**: A PostgreSQL-based time-series database for storing the processed transaction data, including fraud predictions.
-6. **Grafana Dashboard**: Visualizes the transaction data and fraud metrics in real-time.
-7. **Model Build**: Contains the code and data to retrain the machine learning model.
+Big Data systems are typically characterized by high **volume**, **velocity**, and **variety**. This repository is primarily a **velocity-focused** pipeline:
 
----
+- New transaction events are produced continuously by two Kafka producers.
+- Spark consumes the stream incrementally and processes it as an unbounded dataset.
+- Results are written into a database for near-real-time analytics and visualization.
+
+In this ecosystem:
+
+- **Kafka** handles event ingestion.
+- **Spark Structured Streaming** performs the core streaming computation.
+- **TimescaleDB** stores timestamped analytical records.
+- **Grafana** presents operational metrics and fraud trends.
+
+## Architecture and Data Flow
+
+1. [`data_producer/normal_transaction_producer.py`](data_producer/normal_transaction_producer.py) generates normal transactions.
+2. [`data_producer/hacker_transaction_producer.py`](data_producer/hacker_transaction_producer.py) generates suspicious transactions with higher amounts and higher transaction frequency.
+3. Both producers publish JSON records to the Kafka topic `raw_transactions`.
+4. [`data_processor/fraud_detector.py`](data_processor/fraud_detector.py) reads the Kafka stream with Spark Structured Streaming.
+5. On startup, `spark-streaming-job` regenerates the training dataset and fraud model from [`model_build/`](model_build/) so that the runtime model is version-compatible with the container environment.
+6. Spark joins the stream with account metadata from TimescaleDB, derives features, and applies the fraud model.
+7. The streaming job writes the enriched results to the `transactions` table in TimescaleDB.
+8. [`monitoring/grafana-dashboard/fraud_detection_dashboard.json`](monitoring/grafana-dashboard/fraud_detection_dashboard.json) queries the database and visualizes fraud indicators in Grafana.
 
 ## System Architecture Diagram
 
 ![Architecture Diagram](Fraud_alert_dig.gif)
 
----
+## Repository Structure
 
-## Prerequisites
-
-Before running the project, ensure that you have the following installed:
-
-- Docker
-- Docker Compose
-- Python 3.x for model retraining (optional)
-
----
-
-## Setup and Usage
-
-### 1. Clone the Repository
-```bash
-git clone https://github.com/iitravindra/streaming_fraud_detection.git
-cd streaming_fraud_detection
+```text
+streaming_fraud_detection/
+|-- ASSIGNMENT_REPORT.md
+|-- RUN_AND_SUBMIT_GUIDE.md
+|-- SCREENSHOT_GUIDE.md
+|-- README.md
+|-- docker-compose.yml
+|-- data_producer/
+|   |-- Dockerfile
+|   |-- requirements.txt
+|   |-- normal_transaction_producer.py
+|   |-- hacker_transaction_producer.py
+|   `-- wait-for-it.sh
+|-- data_processor/
+|   |-- Dockerfile.spark
+|   |-- requirements.txt
+|   |-- fraud_detection_model.pkl
+|   `-- fraud_detector.py
+|-- model_build/
+|   |-- requirements.txt
+|   |-- training_data_generation.py
+|   |-- ml_model.py
+|   `-- synthetic_fraud_data.csv
+`-- monitoring/
+    |-- init.sql
+    `-- grafana-dashboard/
+        |-- Dockerfile
+        |-- datasource.yaml
+        |-- dashboard-provider.yaml
+        `-- fraud_detection_dashboard.json
 ```
 
-### 2. Build and Run the Docker Containers
-Use Docker Compose to build and start the containers.
+## Installation and Setup
 
-```bash
-docker-compose up --build -d
-```
+### Prerequisites
 
-This command starts all the services defined in the `docker-compose.yml`, including Kafka, Spark, TimescaleDB, and Grafana.
+- Docker Desktop, or Docker Engine with the Compose plugin
+- At least 8 GB RAM recommended for the full stack
+- Python 3.9+ only if you want to retrain the model locally
 
-### 3. Producers
-There are two producers for generating transaction data:
-- **Normal Producer**: Generates regular transaction data every second.
-- **Hacker Producer**: Generates fraudulent transactions intermittently to simulate real-world fraud attempts.
+If your system uses the legacy Compose CLI, replace `docker compose` with `docker-compose`.
 
-Both producers send the transaction data to the Kafka topic `raw_transactions`.
-
-### 4. Spark Structured Streaming
-The Spark job processes incoming transactions from Kafka, creates features, and runs inference using a pre-trained machine learning model. The results (fraud predictions) are written to TimescaleDB for further analysis.
-
-### 5. Database (TimescaleDB)
-TimescaleDB stores the processed transaction data with fraud predictions. A database schema is initialized using the SQL file located at `./monitoring/init.sql`.
-
-### 6. Grafana Dashboard
-Grafana is used to visualize real-time fraud metrics. Once the system is running, you can access the Grafana dashboard at:
-```
-http://localhost:3000
-```
-Login credentials (default):
-- Username: `admin`
-- Password: `admin`
-
-Navigate to Dashboards and click on 'Fraud Detection Dahboard' dashboard.
-
-![Select Dashboard](Select_dashboard.png)
-
-Here, you'll be able to monitor transaction statistics and detect fraud trends over a 10-minute period.
-
-Note - You may need to refresh the dashboard for the first time. Just refresh the dashboard page for the first time and later it will update after every 5 seconds.
-
-## Graphana Dashboard
-
-![Graphana Dashboard](Fraud_Dashboard.gif)
-
----
-
-## Model Training and Retraining
-
-If you want to retrain the fraud detection model, follow these steps:
-
-1. **Train the Model**:
-   The `model_build` directory contains the code to generate synthetic transaction data and train a machine learning model. You can use the provided `ml_model.py` script to train a new model using synthetic data.
-
-   ```bash
-   cd model_build
-   python ml_model.py
-   ```
-
-   This will generate a new model binary file `fraud_detection_model.pkl`.
-
-2. **Update the Model**:
-   After training, move the new model binary from the `model_build` directory to the `data_processor` directory to replace the existing model used by the Spark Structured Streaming job.
-
-   ```bash
-   mv model_build/fraud_detection_model.pkl data_processor/fraud_detection_model.pkl
-   ```
-
-3. **Restart the Spark Job**:
-   After updating the model, restart the Spark Structured Streaming job to load the updated model.
-
-   ```bash
-   docker-compose restart spark-worker
-   ```
-
-This process allows the system to use a new machine learning model for fraud detection.
-
----
-
-## Directory Structure
+For the cleanest final demo before capturing screenshots, first run:
 
 ```bash
-fraud-detection-system/
-├── data_producer/               # Kafka producers (normal and hacker producers)
-│   ├── Dockerfile
-│   ├── hacker_transaction_producer.py
-│   ├── normal_transaction_producer.py
-│   ├── requirements.txt
-│   └── wait-for-it.sh
-├── data_processor/              # Spark Structured Streaming job
-│   ├── Dockerfile.spark
-│   ├── fraud_detection_model.pkl
-│   └── fraud_detector.py        # The fraud detection script
-├── model_build/                 # Machine learning model building scripts
-│   ├── ml_model.py              # Script to train the model
-│   ├── requirements.txt
-│   ├── synthetic_fraud_data.csv
-│   └── training_data_generation.py
-├── monitoring/                  # TimescaleDB and Grafana configurations
-│   ├── grafana-dashboard/       
-│   │   ├── dashboard-provider.yaml
-│   │   ├── datasource.yaml
-│   │   ├── Dockerfile           # Grafana setup
-│   │   └── fraud_detection_dashboard.json
-│   ├── init.sql                 # SQL file to initialize TimescaleDB schema
-├── venv/                        # Python virtual environment (optional)
-├── .gitignore
-├── docker-compose.yml           # Docker Compose configuration
-├── LICENSE
-└── README.md                    # Project documentation
+docker compose down -v --remove-orphans
 ```
 
----
+### Services Started by the Stack
 
-## Key Technologies
+| Service | Purpose | Default Port |
+| --- | --- | --- |
+| Zookeeper | Kafka coordination | `2181` |
+| Kafka broker | Transaction ingestion | `9092` |
+| Spark master | Spark cluster manager | `8080`, `7077` |
+| Spark worker 1 | Additional worker | `8081` |
+| Spark worker 2 | Additional worker | `8082` |
+| Spark streaming job | Model generation and `spark-submit` driver container | none |
+| TimescaleDB | Processed transaction storage | `5432` |
+| Grafana | Dashboard UI | `3000` |
 
-- **Kafka**: Message broker to handle streaming data.
-- **Spark Structured Streaming**: For real-time data processing.
-- **TimescaleDB**: Time-series database built on PostgreSQL for storing transaction data.
-- **Grafana**: Dashboard to visualize the real-time fraud detection metrics.
-- **Docker**: Containerizes all components for easy deployment.
+### One-Command Startup
 
----
+```bash
+docker compose up --build -d
+```
 
-## Future Improvements
+On the first run, allow extra time for `spark-streaming-job` to regenerate the training dataset and fraud model before the streaming job starts.
 
-- **Model Retraining Automation**: Automate the process of moving the model binary to the `data_processor` directory and restarting the Spark job.
-- **Scaling**: Introduce horizontal scaling to support larger transaction volumes.
-- **Enhanced Monitoring**: Add more detailed metrics to Grafana for better insights into system performance.
+### Verify That the Stack Started
 
----
+```bash
+docker compose ps
+```
 
-## License
+You should see containers for Kafka, the two producers, Spark master, two Spark workers, the Spark streaming job, TimescaleDB, and Grafana.
 
-This project is licensed under the MIT License.
+### Application Credentials and Configuration
 
----
+- Kafka topic: `raw_transactions`
+- Database name: `fraud_detection`
+- Database user: `user`
+- Database password: `password`
+- Grafana URL: `http://localhost:3000`
+- Grafana username: `admin`
+- Grafana password: `admin`
 
-## Contributing
+## Commands and Execution Examples
 
-Feel free to open issues or create pull requests to enhance the project.
+These are the best commands to demonstrate the project in a submission or viva.
 
----
+| Command | What it demonstrates | Expected visible output |
+| --- | --- | --- |
+| `docker compose up --build -d` | Full system startup | Container build and startup messages |
+| `docker compose ps` | Service health | List of running containers and ports |
+| `docker compose logs --tail=20 producer` | Normal transaction ingestion | `Produced: {...}` log lines |
+| `docker compose logs --tail=20 hacker-producer` | Fraud-like transaction ingestion | `Produced: {...}` log lines with larger amounts and higher frequency |
+| `docker compose logs --tail=80 spark-streaming-job` | Model generation and streaming execution | training output, Spark job startup, Kafka read, and batch processing logs |
+| `docker compose exec timescaledb psql -U user -d fraud_detection -c "SELECT COUNT(*) AS total_transactions, SUM(CASE WHEN is_fraud THEN 1 ELSE 0 END) AS fraud_transactions FROM transactions;"` | Database output | SQL result showing total processed rows and flagged fraud rows |
 
-## Contact
+The two producer scripts print transactions to standard output, which makes them ideal for screenshots:
 
-For any inquiries, please contact [iit.ravindra@gmail.com](mailto:iit.ravindra@gmail.com).
+- [`data_producer/normal_transaction_producer.py`](data_producer/normal_transaction_producer.py)
+- [`data_producer/hacker_transaction_producer.py`](data_producer/hacker_transaction_producer.py)
 
+## Grafana Dashboard
+
+Once the stack is running, open `http://localhost:3000` and navigate to **Fraud Detection Dashboard**.
+
+Existing dashboard visuals included in the repository:
+
+- [`Fraud_alert_dig.gif`](Fraud_alert_dig.gif)
+- [`Fraud_Dashboard.gif`](Fraud_Dashboard.gif)
+- [`Select_dashboard.png`](Select_dashboard.png)
+
+The dashboard reports:
+
+- Fraud count over time
+- Fraud percentage in the recent window
+- Fraud rate by transaction method
+- Fraud hotspots by country
+- Recent fraud transactions
+
+## Troubleshooting
+
+### Clean restart
+
+```bash
+docker compose down -v --remove-orphans
+docker compose up --build -d
+```
+
+### Check the streaming job
+
+```bash
+docker compose logs --tail=80 spark-streaming-job
+```
+
+### Check whether records are reaching the database
+
+```bash
+docker compose exec timescaledb psql -U user -d fraud_detection -c "SELECT COUNT(*) AS total_transactions, SUM(CASE WHEN is_fraud THEN 1 ELSE 0 END) AS fraud_transactions FROM transactions;"
+```
+
+If Grafana opens but the panels are empty, wait another 30 to 60 seconds and refresh the dashboard.
+
+## Case Study
+
+### Domain
+
+**Finance / Banking**
+
+### Problem Statement
+
+Banks need to identify potentially fraudulent transactions as soon as they occur so that suspicious activity can be investigated or blocked before losses increase.
+
+### Pipeline
+
+| Stage | Implementation in this repository |
+| --- | --- |
+| Input | Synthetic transaction events produced by the two Kafka producers |
+| Streaming ingestion | Kafka topic `raw_transactions` |
+| Processing | Spark Structured Streaming parses JSON, joins account metadata, derives features, and calls the model |
+| Prediction | Spark calls a fraud model rebuilt from the included training code and dataset |
+| Output storage | TimescaleDB `transactions` table |
+| Visualization | Grafana dashboard backed by SQL queries |
+
+## Advantages and Limitations
+
+### Advantages
+
+- Spark Structured Streaming lets the project treat incoming Kafka events as a continuous table and process them incrementally.
+- Kafka decouples data generation from data processing.
+- Docker Compose makes the system reproducible for demos and academic evaluation.
+- Grafana provides direct evidence of output for screenshots and presentations.
+- The repository includes both training code and inference code, which strengthens the end-to-end narrative.
+
+### Limitations
+
+- The dataset is synthetic and relatively small compared with industrial fraud systems.
+- The fraud model uses only a small set of engineered features.
+- The producers simulate fraud patterns rather than capturing real adversarial behavior.
+- This is a teaching/demo system, not a production-hardened banking platform.
+
+## Model Retraining
+
+The containerized demo automatically rebuilds the model before starting the Spark streaming job so that the runtime model always matches the installed Python packages. Manual retraining is still useful if your assignment requires separate screenshots of the machine-learning stage.
+
+If `py -3` is not available on Windows, replace it with `python`.
+
+### PowerShell
+
+```powershell
+Set-Location .\model_build
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python .\training_data_generation.py
+python .\ml_model.py
+Set-Location ..
+docker compose restart spark-streaming-job
+```
+
+### Bash
+
+```bash
+cd model_build
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python training_data_generation.py
+python ml_model.py
+cd ..
+docker compose restart spark-streaming-job
+```
+
+## Key Files for Academic Evaluation
+
+| File | Why it matters |
+| --- | --- |
+| [`ASSIGNMENT_REPORT.md`](ASSIGNMENT_REPORT.md) | Submission-oriented write-up mapped to the rubric |
+| [`RUN_AND_SUBMIT_GUIDE.md`](RUN_AND_SUBMIT_GUIDE.md) | Step-by-step operating guide for the final demo and screenshot capture |
+| [`SCREENSHOT_GUIDE.md`](SCREENSHOT_GUIDE.md) | Exact commands and screenshot checklist |
+| [`docker-compose.yml`](docker-compose.yml) | Defines the full multi-service stack |
+| [`data_processor/fraud_detector.py`](data_processor/fraud_detector.py) | Main Spark Structured Streaming job |
+| [`monitoring/init.sql`](monitoring/init.sql) | Database schema and TimescaleDB extension initialization |
+| [`model_build/ml_model.py`](model_build/ml_model.py) | Fraud model training script |
+| [`monitoring/grafana-dashboard/fraud_detection_dashboard.json`](monitoring/grafana-dashboard/fraud_detection_dashboard.json) | Dashboard queries and panels |
+
+## References
+
+1. NIST Big Data Public Working Group. *NIST Big Data Interoperability Framework: Volume 1, Big Data Definitions*. https://www.nist.gov/publications/nist-big-data-interoperability-framework-volume-1-big-data-definitions
+2. Apache Spark. *Structured Streaming Programming Guide*. https://spark.apache.org/docs/3.5.6/structured-streaming-programming-guide.html
+3. Apache Kafka. *Introduction*. https://kafka.apache.org/intro/
+4. Docker Docs. *What is Docker Compose?* https://docs.docker.com/get-started/docker-concepts/the-basics/what-is-docker-compose/
+5. Timescale Documentation. https://docs.timescale.com/
+6. Grafana Docs. *PostgreSQL data source*. https://grafana.com/docs/grafana/latest/datasources/postgres/
