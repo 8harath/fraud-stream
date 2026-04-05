@@ -1,39 +1,49 @@
-import time
-import random
-from kafka import KafkaProducer
 import json
+import os
+import random
+import time
+from datetime import datetime
+
 import numpy as np
-from datetime import datetime, timedelta
+from kafka import KafkaProducer
+
+ACCOUNT_IDS = [11111, 22222]
+LOCATIONS = ["USA", "Canada", "UK", "Germany", "France", "India", "China"]
+TRANSACTION_METHODS = ["CreditCard", "BankTransfer", "PayPal", "Cryptocurrency"]
 
 
 class TransactionProducer:
-    def __init__(self, brokers, topic):
+    def __init__(self, brokers, topic, interval_seconds=1.0):
         self.producer = KafkaProducer(
             bootstrap_servers=brokers,
-            value_serializer=lambda v: json.dumps(v).encode('utf-8')
+            value_serializer=lambda value: json.dumps(value).encode("utf-8"),
+            acks="all",
+            retries=5,
         )
         self.topic = topic
-    # Function to generate random datetime between two datetime objects
+        self.interval_seconds = interval_seconds
+
+    def build_transaction(self):
+        return {
+            "account_id": random.choice(ACCOUNT_IDS),
+            "transaction_amount": round(np.random.uniform(1, 1000), 2),
+            "transaction_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "location": random.choice(LOCATIONS),
+            "transaction_method": random.choice(TRANSACTION_METHODS),
+            "user_transactions_last_24h": int(np.random.randint(0, 4)),
+        }
+
     def produce_transactions(self):
         while True:
-            transaction = {
-            'account_id': random.choice([11111, 22222]),  # Ensures account_id is either 11111 or 22222
-            'transaction_amount': round(np.random.uniform(1, 1000), 2),  # Transaction amount between 1 and 1000
-            'transaction_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),  # Current datetime in a PostgreSQL-friendly format
-            'location': random.choice(['USA', 'Canada', 'UK', 'Germany', 'France', 'India', 'China']),
-            'transaction_method': random.choice(['CreditCard', 'BankTransfer', 'PayPal', 'Cryptocurrency']),
-            'user_transactions_last_24h': np.random.randint(0, 4)  # Number of transactions made by the user in the last 24 hours;[]
-            }
-
-            # Send transaction data to Kafka topic
-            self.producer.send(self.topic, value=transaction)
+            transaction = self.build_transaction()
+            self.producer.send(self.topic, value=transaction).get(timeout=10)
             print(f"Produced: {transaction}")
-            # Sleep for a certain interval before producing the next transaction
-            time.sleep(1)
+            time.sleep(self.interval_seconds)
 
-if __name__ == '__main__':
-    brokers = ['broker:29092']
-    topic = 'raw_transactions'
 
-    producer = TransactionProducer(brokers, topic)
-    producer.produce_transactions()
+if __name__ == "__main__":
+    brokers = os.getenv("KAFKA_BROKERS", "broker:29092").split(",")
+    topic = os.getenv("KAFKA_TOPIC", "raw_transactions")
+    interval_seconds = float(os.getenv("PRODUCER_INTERVAL_SECONDS", "1"))
+
+    TransactionProducer(brokers, topic, interval_seconds).produce_transactions()
