@@ -1,4 +1,4 @@
-version: '2'
+version: '2.4'
 services:
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
@@ -11,11 +11,12 @@ services:
       ZOOKEEPER_TICK_TIME: 2000
 
   broker:
-    image: confluentinc/cp-server:7.5.0
+    image: confluentinc/cp-kafka:7.5.0
     hostname: broker
     container_name: broker
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_started
     ports:
       - "9092:9092"
       - "9101:9101"
@@ -24,40 +25,19 @@ services:
       KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:29092,PLAINTEXT_HOST://localhost:9092
-      KAFKA_METRIC_REPORTERS: io.confluent.metrics.reporter.ConfluentMetricsReporter
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_CONFLUENT_LICENSE_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_CONFLUENT_BALANCER_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
       KAFKA_JMX_PORT: 9101
       KAFKA_JMX_HOSTNAME: localhost
-      KAFKA_CONFLUENT_SCHEMA_REGISTRY_URL: http://schema-registry:8081
-      CONFLUENT_METRICS_REPORTER_BOOTSTRAP_SERVERS: broker:29092
-      CONFLUENT_METRICS_REPORTER_TOPIC_REPLICAS: 1
-      CONFLUENT_METRICS_ENABLE: 'true'
-      CONFLUENT_SUPPORT_CUSTOMER_ID: 'anonymous'
-
-  control-center:
-    image: confluentinc/cp-enterprise-control-center:7.5.0
-    hostname: control-center
-    container_name: control-center
-    depends_on:
-      - broker
-    ports:
-      - "9021:9021"
-    environment:
-      CONTROL_CENTER_BOOTSTRAP_SERVERS: 'broker:29092'
-      CONTROL_CENTER_CONNECT_CONNECT-DEFAULT_CLUSTER: 'connect:8083'
-      CONTROL_CENTER_KSQL_KSQLDB1_URL: "http://ksqldb-server:8088"
-      CONTROL_CENTER_KSQL_KSQLDB1_ADVERTISED_URL: "http://localhost:8088"
-      CONTROL_CENTER_SCHEMA_REGISTRY_URL: "http://schema-registry:8081"
-      CONTROL_CENTER_REPLICATION_FACTOR: 1
-      CONTROL_CENTER_INTERNAL_TOPICS_PARTITIONS: 1
-      CONTROL_CENTER_MONITORING_INTERCEPTOR_TOPIC_PARTITIONS: 1
-      CONFLUENT_METRICS_TOPIC_REPLICATION: 1
-      PORT: 9021
+    healthcheck:
+      test: ["CMD-SHELL", "cub kafka-ready -b localhost:9092 1 30"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
 
   producer:
     build:
@@ -65,8 +45,8 @@ services:
       args:
         script: normal_transaction_producer.py
     depends_on:
-      - zookeeper
-      - broker
+      broker:
+        condition: service_healthy
     environment:
       - KAFKA_BROKERS=broker:29092
       - KAFKA_TOPIC=raw_transactions
@@ -77,8 +57,8 @@ services:
       args:
         script: hacker_transaction_producer.py
     depends_on:
-      - zookeeper
-      - broker
+      broker:
+        condition: service_healthy
     environment:
       - KAFKA_BROKERS=broker:29092
       - KAFKA_TOPIC=raw_transactions
@@ -111,7 +91,8 @@ services:
       - SPARK_WORKER_MEMORY=1G
       - SPARK_WORKER_CORES=1
     depends_on:
-      - spark-master
+      spark-master:
+        condition: service_started
     ports:
       - "8081:8081"  # Spark worker web UI
 
@@ -126,15 +107,58 @@ services:
       - SPARK_WORKER_MEMORY=1G
       - SPARK_WORKER_CORES=1
     depends_on:
-      - spark-master
-      - spark-worker-1
-      - timescaledb
-      - producer
+      spark-master:
+        condition: service_started
     ports:
       - "8082:8081"  # Spark worker web UI
+
+  spark-streaming-job:
+    build:
+      context: ./data_processor
+      dockerfile: Dockerfile.spark  # Use the custom Dockerfile
+    container_name: spark-streaming-job
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=broker:29092
+      - KAFKA_TOPIC=raw_transactions
+      - DB_HOST=timescaledb
+      - DB_PORT=5432
+      - DB_NAME=fraud_detection
+      - DB_USER=user
+      - DB_PASSWORD=password
+      - MODEL_PATH=/opt/model-build/fraud_detection_model.pkl
+    depends_on:
+      spark-master:
+        condition: service_started
+      spark-worker-1:
+        condition: service_started
+      spark-worker-2:
+        condition: service_started
+      broker:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      producer:
+        condition: service_started
     volumes:
       - ./data_processor:/opt/spark-apps
-    command: ["/bin/bash", "-c", "cd /opt/spark-apps/ && /opt/bitnami/spark/bin/spark-submit --master spark://spark-master:7077 --deploy-mode client --packages org.postgresql:postgresql:42.2.23,org.apache.spark:spark-sql-kafka-0-10_2.12:3.1.2 fraud_detector.py"]
+      - ./data_processor/checkpoints:/opt/spark-checkpoints
+      - ./model_build:/opt/model-build
+    command:
+      - /bin/bash
+      - -c
+      - >
+        /usr/local/bin/wait-for-it.sh broker 9092 --
+        /usr/local/bin/wait-for-it.sh timescaledb 5432 --
+        /usr/local/bin/wait-for-it.sh spark-master 7077 --
+        sh -c "cd /opt/model-build &&
+        python training_data_generation.py &&
+        python ml_model.py &&
+        cd /opt/spark-apps &&
+        /opt/bitnami/spark/bin/spark-submit
+        --master spark://spark-master:7077
+        --deploy-mode client
+        --packages org.postgresql:postgresql:42.2.23,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.2
+        fraud_detector.py"
 
   timescaledb:
     image: timescale/timescaledb:latest-pg14
@@ -147,6 +171,12 @@ services:
     volumes:
       - ./monitoring/init.sql:/docker-entrypoint-initdb.d/init.sql  # Mount the SQL initialization file
     restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d fraud_detection"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
   grafana:
     build:
@@ -156,4 +186,5 @@ services:
     ports:
       - "3000:3000"
     depends_on:
-        - timescaledb
+      timescaledb:
+        condition: service_healthy
