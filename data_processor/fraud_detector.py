@@ -1,146 +1,198 @@
-from pyspark.sql import SparkSession
-from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType,TimestampType,BooleanType
-from pyspark.sql.functions import from_json, col, hour, lit,udf
+import os
 import pickle
+import time
+from pathlib import Path
+
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier  # Example model, replace with your model
-import psycopg2  # PostgreSQL driver
-from psycopg2 import sql
-import numpy as np
-from datetime import datetime, timedelta
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import (
+    broadcast,
+    col,
+    current_date,
+    datediff,
+    from_json,
+    hour,
+    to_timestamp,
+    udf,
+)
+from pyspark.sql.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+)
+
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "broker:29092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "raw_transactions")
+DB_HOST = os.getenv("DB_HOST", "timescaledb")
+DB_PORT = os.getenv("DB_PORT", "5432")
+DB_NAME = os.getenv("DB_NAME", "fraud_detection")
+DB_USER = os.getenv("DB_USER", "user")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "password")
+DB_DRIVER = "org.postgresql.Driver"
+ACCOUNT_DETAILS_TABLE = "account_details"
+TRANSACTIONS_TABLE = "transactions"
+CHECKPOINT_LOCATION = os.getenv("CHECKPOINT_LOCATION", "/opt/spark-checkpoints/fraud-detector")
+ACCOUNT_DETAILS_RETRY_COUNT = int(os.getenv("ACCOUNT_DETAILS_RETRY_COUNT", "24"))
+ACCOUNT_DETAILS_RETRY_DELAY_SECONDS = int(os.getenv("ACCOUNT_DETAILS_RETRY_DELAY_SECONDS", "5"))
+MODEL_PATH = Path(os.getenv("MODEL_PATH", str(Path(__file__).with_name("fraud_detection_model.pkl"))))
+OUTPUT_COLUMNS = [
+    "account_id",
+    "transaction_amount",
+    "transaction_time",
+    "location",
+    "transaction_method",
+    "account_age",
+    "transaction_hour",
+    "user_transactions_last_24h",
+    "is_fraud",
+]
+
+SCHEMA = StructType(
+    [
+        StructField("account_id", IntegerType(), True),
+        StructField("transaction_amount", DoubleType(), True),
+        StructField("transaction_time", StringType(), True),
+        StructField("location", StringType(), True),
+        StructField("transaction_method", StringType(), True),
+        StructField("user_transactions_last_24h", IntegerType(), True),
+    ]
+)
 
 
-# Initialize Spark session
-spark = SparkSession.builder \
-    .appName("KafkaFraudDetection") \
-    .getOrCreate()
-
-# PostgreSQL connection setup
-def get_db_connection():
-    connection = psycopg2.connect(
-        host="timescaledb",  # Update with the correct Docker service name or IP
-        database="fraud_detection",
-        user="user", 
-        password="password"
-    )
-    return connection
-
-# Read `account_details` table from TimescaleDB running in Docker
-def get_timescale_connection():
+def get_jdbc_options(dbtable):
     return {
-        "url": "jdbc:postgresql://timescaledb:5432/fraud_detection",
-        "driver": "org.postgresql.Driver",
-        "user": "user",  
-        "password": "password",
-        "dbtable": "account_details"
+        "url": f"jdbc:postgresql://{DB_HOST}:{DB_PORT}/{DB_NAME}",
+        "driver": DB_DRIVER,
+        "user": DB_USER,
+        "password": DB_PASSWORD,
+        "dbtable": dbtable,
     }
 
-# Define schema of transaction data (adjust according to your data)
-schema = StructType([
-    StructField("account_id", IntegerType(), True),
-    StructField("transaction_amount", DoubleType(), True),
-    StructField("transaction_time", TimestampType(), True),
-    StructField("location", StringType(), True),
-    StructField("transaction_method", StringType(), True),
-    StructField("user_transactions_last_24h", IntegerType(), True),
-])
 
-# Load pre-trained model (from scikit-learn)
-with open('fraud_detection_model.pkl', 'rb') as model_file:
+spark = SparkSession.builder.appName("KafkaFraudDetection").getOrCreate()
+spark.sparkContext.setLogLevel(os.getenv("SPARK_LOG_LEVEL", "WARN"))
+
+with MODEL_PATH.open("rb") as model_file:
     model = pickle.load(model_file)
 
+model_broadcast = spark.sparkContext.broadcast(model)
 
-# Step 5: UDF to run fraud detection inference
+
 @udf(BooleanType())
 def detect_fraud_udf(transaction_amount, transaction_hour, account_age, user_transactions_last_24h):
-    # Prepare a dictionary for a single transaction
-    transaction = {
-        'transaction_amount': transaction_amount,
-        'transaction_hour': transaction_hour,
-        'account_age': account_age,
-        'user_transactions_last_24h': user_transactions_last_24h
-    }
+    if None in (transaction_amount, transaction_hour, account_age, user_transactions_last_24h):
+        return False
 
-    # Ensure all model features are present
-    model_features = ['transaction_amount', 'transaction_hour', 'account_age',
-                      'user_transactions_last_24h']
-
-    # Add missing features as 0 (for one-hot encoded fields)
-    for feature in model_features:
-        if feature not in transaction:
-            transaction[feature] = 0
-
-    # Convert to a DataFrame for prediction
-    transaction_df = pd.DataFrame([transaction])
-    
-    # Perform fraud detection using pre-trained model
-    is_fraud = model.predict(transaction_df)[0]
-    return bool(is_fraud)
+    transaction_df = pd.DataFrame(
+        [
+            {
+                "transaction_amount": float(transaction_amount),
+                "transaction_hour": int(transaction_hour),
+                "account_age": int(account_age),
+                "user_transactions_last_24h": int(user_transactions_last_24h),
+            }
+        ]
+    )
+    return bool(model_broadcast.value.predict(transaction_df)[0])
 
 
-# Read streaming data from Kafka
-transaction_stream = spark \
-    .readStream \
-    .format("kafka") \
-    .option("kafka.bootstrap.servers", "broker:29092") \
-    .option("subscribe", "raw_transactions") \
+def load_account_details_with_retry():
+    last_error = None
+    options = get_jdbc_options(ACCOUNT_DETAILS_TABLE)
+
+    for attempt in range(1, ACCOUNT_DETAILS_RETRY_COUNT + 1):
+        try:
+            return (
+                spark.read.format("jdbc")
+                .option("url", options["url"])
+                .option("dbtable", options["dbtable"])
+                .option("user", options["user"])
+                .option("password", options["password"])
+                .option("driver", options["driver"])
+                .load()
+            )
+        except Exception as exc:  # pragma: no cover - runtime retry path
+            last_error = exc
+            print(
+                f"Attempt {attempt}/{ACCOUNT_DETAILS_RETRY_COUNT} to load account details failed. "
+                f"Retrying in {ACCOUNT_DETAILS_RETRY_DELAY_SECONDS} seconds."
+            )
+            time.sleep(ACCOUNT_DETAILS_RETRY_DELAY_SECONDS)
+
+    raise RuntimeError("Unable to load account details from TimescaleDB after multiple retries.") from last_error
+
+
+transaction_stream = (
+    spark.readStream.format("kafka")
+    .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)
+    .option("subscribe", KAFKA_TOPIC)
+    .option("startingOffsets", "latest")
+    .option("failOnDataLoss", "false")
     .load()
+)
 
-# Deserialize Kafka value (transaction data is in JSON format)
-transaction_data = transaction_stream.selectExpr("CAST(value AS STRING)")
-transaction_json = transaction_data.select(from_json(col("value"), schema).alias("transaction_data"))
+transaction_df = (
+    transaction_stream.selectExpr("CAST(value AS STRING)")
+    .select(from_json(col("value"), SCHEMA).alias("transaction_data"))
+    .filter(col("transaction_data").isNotNull())
+    .select("transaction_data.*")
+    .withColumn("transaction_time", to_timestamp(col("transaction_time"), "yyyy-MM-dd HH:mm:ss"))
+    .dropna(
+        subset=[
+            "account_id",
+            "transaction_amount",
+            "transaction_time",
+            "location",
+            "transaction_method",
+            "user_transactions_last_24h",
+        ]
+    )
+)
 
-# Convert the JSON into individual columns
-transaction_df = transaction_json.select("transaction_data.*")
+account_details_df = load_account_details_with_retry().cache()
 
-# Load the account_details table into a DataFrame
-account_details_df = spark.read \
-    .format("jdbc") \
-    .option("url", get_timescale_connection()['url']) \
-    .option("dbtable", get_timescale_connection()['dbtable']) \
-    .option("user", get_timescale_connection()['user']) \
-    .option("password", get_timescale_connection()['password']) \
-    .option("driver", get_timescale_connection()['driver']) \
-    .load()
+joined_df = (
+    transaction_df.join(broadcast(account_details_df), "account_id", "inner")
+    .withColumn("account_age", datediff(current_date(), col("signup_time").cast("date")))
+    .withColumn("transaction_hour", hour("transaction_time"))
+    .withColumn(
+        "is_fraud",
+        detect_fraud_udf(
+            col("transaction_amount"),
+            col("transaction_hour"),
+            col("account_age"),
+            col("user_transactions_last_24h"),
+        ),
+    )
+)
 
-# caching the DF as we are going to use it multiple times
-account_details_df.cache()
 
-#Join `transaction_df` with `account_details_df` to get `account_age`
-joined_df = transaction_df.join(account_details_df, "account_id") \
-    .withColumn("account_age", (lit(datetime.now()) - col("signup_time")).cast("int") / 86400)  # Account age in days
-
-# Extract transaction hour from `transaction_time`
-joined_df = joined_df.withColumn("transaction_hour", hour("transaction_time"))
-
-# modify and add later logic to calculate user_transactions_last_24h, Right now it's hardcode and coming from data producers.
-# Ideally user_transactions_last_24h should be calculated by setting a counter of transctions.
-#joined_df = joined_df.withColumn("user_transactions_last_24h", lit(0))
-
-joined_df = joined_df.withColumn("is_fraud", detect_fraud_udf(
-    col("transaction_amount"),
-    col("transaction_hour"),
-    col("account_age"),
-    col("user_transactions_last_24h")
-))
-
-# Step 7: Write the result (including `is_fraud`) to the PostgreSQL (TimescaleDB) transactions table
 def write_to_db(batch_df, batch_id):
-    # Drop the 'signup_time' column from df.
-    cleaned_batch_df = batch_df.drop("signup_time")
-    # write df in the  transactions table in timescale db.
-    cleaned_batch_df.write \
-        .format("jdbc") \
-        .option("url", get_timescale_connection()['url']) \
-        .option("dbtable", "transactions") \
-        .option("user", get_timescale_connection()['user']) \
-        .option("password", get_timescale_connection()['password']) \
-        .option("driver", get_timescale_connection()['driver']) \
-        .mode("append") \
-        .save()
+    del batch_id
 
-# Apply processing and detect fraud in real-time
-joined_df.writeStream \
-    .foreachBatch(write_to_db) \
-    .start() \
+    if batch_df.rdd.isEmpty():
+        return
+
+    options = get_jdbc_options(TRANSACTIONS_TABLE)
+    cleaned_batch_df = batch_df.select(*OUTPUT_COLUMNS)
+    (
+        cleaned_batch_df.write.format("jdbc")
+        .option("url", options["url"])
+        .option("dbtable", options["dbtable"])
+        .option("user", options["user"])
+        .option("password", options["password"])
+        .option("driver", options["driver"])
+        .mode("append")
+        .save()
+    )
+
+
+(
+    joined_df.writeStream.foreachBatch(write_to_db)
+    .option("checkpointLocation", CHECKPOINT_LOCATION)
+    .start()
     .awaitTermination()
+)
